@@ -10,6 +10,9 @@
 //   3. Pre-renders each page in jsdom and writes the rendered markup into
 //      <div id="root">, so the HTML Google receives already contains every
 //      heading, paragraph and link. React still mounts on top as before.
+//   4. Serves React from /vendor (same files as unpkg) and adds a safety net:
+//      if a page script fails, the pre-rendered content is kept on screen
+//      instead of being wiped by React.
 //
 // Run locally with `npm run build`, preview with `npm run preview`.
 // Authoring is unchanged: keep editing the .html and .jsx files in the repo root.
@@ -54,11 +57,63 @@ for (const f of jsxFiles) {
   fs.writeFileSync(path.join(DIST, f.replace(/\.jsx$/, '.js')), code);
 }
 
+// ---------------------------------------------------------------- 2b. self-host React
+// Serve React from the site itself instead of unpkg.com, so a page never
+// depends on a third-party CDN being reachable (for visitors or for Google's
+// renderer). These are the exact same 18.3.1 files, so the existing SRI
+// integrity hashes in the pages still match.
+fs.mkdirSync(path.join(DIST, 'vendor'), { recursive: true });
+for (const [pkg, file] of [['react', 'react.production.min.js'], ['react-dom', 'react-dom.production.min.js']]) {
+  fs.copyFileSync(path.join(ROOT, 'node_modules', pkg, 'umd', file), path.join(DIST, 'vendor', file));
+}
+
+// ---------------------------------------------------------------- 2c. safety net
+// Runs right after React loads and wraps every page's root render in an error
+// boundary. If any page script fails — a file that didn't load, a bug, an
+// unsupported browser feature — React would normally unmount the whole page
+// and leave an empty <div id="root">. Instead, the boundary puts the
+// pre-rendered HTML back, so visitors and search engines still get the full
+// content (links work; only interactive extras like menus are lost).
+// If React itself fails to load, the page scripts stop before rendering and
+// the pre-rendered HTML simply stays as it is.
+const SAFETY_NET = `<script>
+(function () {
+  var root = document.getElementById('root');
+  var R = window.React, D = window.ReactDOM;
+  if (!root || !R || !D || !D.createRoot) return;
+  var saved = root.innerHTML;
+  if (!saved) return;
+  function Keep(props) { R.Component.call(this, props); this.state = { failed: false }; }
+  Keep.prototype = Object.create(R.Component.prototype);
+  Keep.prototype.constructor = Keep;
+  Keep.getDerivedStateFromError = function () { return { failed: true }; };
+  Keep.prototype.componentDidCatch = function (err) {
+    try { console.error('[safety-net] page script failed; keeping pre-rendered content', err); } catch (e) {}
+  };
+  Keep.prototype.render = function () {
+    if (!this.state.failed) return this.props.children;
+    return R.createElement('div', { style: { display: 'contents' }, dangerouslySetInnerHTML: { __html: saved } });
+  };
+  var createRoot = D.createRoot;
+  D.createRoot = function (el, opts) {
+    var r = createRoot.call(this, el, opts);
+    if (el !== root) return r;
+    var render = r.render.bind(r);
+    r.render = function (child) { return render(R.createElement(Keep, null, child)); };
+    return r;
+  };
+})();
+</script>`;
+
 const BABEL_TAG = /[ \t]*<script[^>]*src="https:\/\/unpkg\.com\/@babel\/standalone[^"]*"[^>]*><\/script>\s*\n?/;
-const toPlainScripts = html =>
-  html
+const REACT_DOM_TAG = /(<script[^>]*src="\/vendor\/react-dom\.production\.min\.js"[^>]*><\/script>)/;
+const toPlainScripts = html => {
+  const out = html
     .replace(BABEL_TAG, '')
-    .replace(/<script type="text\/babel" src="([^"]+)\.jsx"><\/script>/g, '<script src="$1.js"></script>');
+    .replace(/<script type="text\/babel" src="([^"]+)\.jsx"><\/script>/g, '<script src="$1.js"></script>')
+    .replace(/https:\/\/unpkg\.com\/(react(?:-dom)?)@18\.3\.1\/umd\//g, '/vendor/');
+  return REACT_DOM_TAG.test(out) ? out.replace(REACT_DOM_TAG, `$1\n${SAFETY_NET}`) : out;
+};
 
 // ---------------------------------------------------------------- 3. pre-render
 // Serve the CDN React builds from node_modules (same 18.3.1 version) and every
